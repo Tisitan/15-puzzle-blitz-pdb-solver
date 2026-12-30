@@ -3,6 +3,7 @@
 import gc
 import os
 from itertools import combinations, permutations
+from operator import itemgetter
 
 
 GROUPS = ((1, 2, 3, 4, 6), (5, 9, 10, 13, 14), (7, 8, 11, 12, 15))
@@ -23,7 +24,6 @@ def small_solution(board):
     distance = sum(manhattan(i, t - 1) for i, t in enumerate(board) if t)
     if distance > SMALL_LIMIT:
         return None
-    path = []
 
     def visit(z, prev, left, h):
         if not h:
@@ -36,7 +36,6 @@ def small_solution(board):
             if new < left:
                 board[z] = tile
                 if visit(p, z, left - 1, new):
-                    path.append(p)
                     return True
                 board[p] = tile
         return False
@@ -44,23 +43,33 @@ def small_solution(board):
     blank = board.index(0)
     for bound in range(distance, SMALL_LIMIT + 1, 2):
         if visit(blank, 16, bound, distance):
-            return path[::-1]
+            return bound
     board[blank] = 0
     return None
 
 
+REFLECTIONS = (tuple(range(16)), FLIP, tuple(reversed(FLIP)), tuple(reversed(range(16))))
+
+
 def geometry():
-    # A vertex is an unordered set of occupied squares plus the connected
-    # component of the blank. Within a component the blank moves for free.
-    cells = {}
+    # A vertex consists of occupied squares and a free component of the
+    # blank. Both diagonal reflections preserve checkerboard parity.
+    # The two low bits of each vertex number record these reflections.
+    cells = [None] * 65536
+    moves = [None] * 65536
+    family = [None] * 65536
+    layouts = []
     sides = ([], [])
-    moves = {}
+    bits = [1 << p for p in range(16)]
     n = 0
-    for a, b, c, d, e in combinations([1 << p for p in range(16)], 5):
-        mask = a | b | c | d | e
-        moves[mask] = [None] * 48
-        ids = cells[mask] = [-1] * 16
+    for positions in combinations(range(16), 5):
+        a, b, c, d, e = positions
+        mask = bits[a] | bits[b] | bits[c] | bits[d] | bits[e]
+        if cells[mask] is not None:
+            continue
+        ids = cells[mask] = [None] * 16
         free = 65535 ^ mask
+        side = sides[(mask & 0x5a5a).bit_count() % 2]
         while free:
             area = free & -free
             while True:
@@ -75,81 +84,136 @@ def geometry():
                 bit = area & -area
                 ids[bit.bit_length() - 1] = n
                 area ^= bit
-            sides[(mask & 0x5a5a).bit_count() % 2].append(n)
-            n += 1
+            side.append(n >> 2)
+            n += 4
+        rows = [[None] * 48 for _ in range(4)]
+        layouts.append((positions, mask, rows, ids))
+        moves[mask] = rows[0]
+        family[mask] = rows
+        for k in range(1, 4):
+            flip = REFLECTIONS[k]
+            other = (bits[flip[a]] | bits[flip[b]] | bits[flip[c]] |
+                     bits[flip[d]] | bits[flip[e]])
+            if cells[other] is not None:
+                continue
+            cells[other] = [None if ids[p] is None else ids[p] + k for p in flip]
+            moves[other] = rows[k]
+            family[other] = rows[k], rows[k ^ 1], rows[k ^ 2], rows[k ^ 3]
 
-    # Each slide removes one element from the sorted list of squares
-    # and reinserts it at its new rank. The same shuffle works for all
-    # 120 assignments of labels to those squares.
+    # Sort tiles in the representative's coordinates. A slide shuffles
+    # the 120 assignments according to its change of position order.
     ranks = {perm: i for i, perm in enumerate(permutations(range(5)))}
     shuffles = {}
+
+    def shuffle(indices):
+        if indices not in shuffles:
+            reorder = itemgetter(*indices)
+            order = tuple(ranks[reorder(labels)] for labels in ranks)
+            low = bytes(16 + r for r in order)
+            high = bytes(136 + r for r in order)
+            shuffles[indices] = order, low + high, high + low
+        return shuffles[indices]
+
+    cross = []
     for i in range(5):
+        temp = []
         for j in range(5):
             indices = list(range(5))
             indices.insert(j, indices.pop(i))
-            shuffles[i, j] = tuple(ranks[tuple(order[k] for k in indices)]
-                                   for order in ranks)
-    # bytes.translate requires 256 entries. Our 120 permutation slots
-    # occupy the last 120 bytes of each big-endian lookup table.
-    offsets = {key: bytes(i + 136 for i in order) for key, order in shuffles.items()}
-    direct = [[] for _ in range(n)]
-    shifted = [[] for _ in range(n)]
-    # Construct each undirected slide once, in both directions.
-    forward = [[(q, EDGE[p, q], EDGE[q, p]) for q in ADJ[p] if q > p]
-               for p in range(16)]
-    for mask, ids in cells.items():
-        row = moves[mask]
-        rest = mask
-        for i in range(5):
-            bit = rest & -rest
-            rest ^= bit
-            p = bit.bit_length() - 1
-            for q, edge, reverse in forward[p]:
+            temp.append(shuffle(tuple(indices)))
+        cross.append(temp)
+    identity = cross[0][0][0]
+    direct = [[] for _ in range(n // 4)]
+    shifted = [[] for _ in direct]
+    turning = [[] for _ in direct]
+    edges = {(p, q): tuple(EDGE[f[p], f[q]] for f in REFLECTIONS) for p, q in EDGE}
+    forward = [[(q, edges[p, q], edges[q, p], bits[p] | bits[q], bits[q] - 2 * bits[p])
+                for q in ADJ[p]] for p in range(16)]
+    for positions, mask, rows, ids in layouts:
+        r0, r1, r2, r3 = rows
+        for i, p in enumerate(positions):
+            for q, edge, reverse, toggle, between in forward[p]:
                 a = ids[q]
-                if a < 0:
+                if a is None:
                     continue
-                new = mask ^ bit ^ (1 << q)
-                j = (new & ((1 << q) - 1)).bit_count()
+                new = mask ^ toggle
                 b = cells[new][p]
-                order, back = shuffles[i, j], shuffles[j, i]
-                row[edge] = moves[new], order, b
-                moves[new][reverse] = row, back, a
-                if i == j:
-                    direct[a].append(b)
-                    direct[b].append(a)
+                u, v, turn = a >> 2, b >> 2, b & 3
+                if turn:
+                    # A change of representative can reorder all five tiles.
+                    dest = list(positions)
+                    dest[i] = q
+                    flip = REFLECTIONS[turn]
+                    indices = tuple(sorted(range(5), key=lambda k: flip[dest[k]]))
+                    order, same, switched = shuffle(indices)
+                    if turn == 1:
+                        shifted[u].append((v, switched))
+                    else:
+                        turning[u].append((v, switched if turn == 3 else same))
+                elif q < p:
+                    continue
+                elif mask & between:
+                    j = i + (mask & between).bit_count()
+                    order, first, _ = cross[i][j]
+                    back, second, _ = cross[j][i]
+                    shifted[u].append((v, first))
+                    shifted[v].append((u, second))
                 else:
-                    shifted[a].append((b, offsets[i, j]))
-                    shifted[b].append((a, offsets[j, i]))
-    return cells, moves, ranks, sides, direct, shifted
+                    order = back = identity
+                    direct[u].append(v)
+                    direct[v].append(u)
+                d0, d1, d2, d3 = family[new]
+                x, y, z, w = edge
+                r0[x] = d0, order, b
+                r1[y] = d1, order, b ^ 1
+                r2[z] = d2, order, b ^ 2
+                r3[w] = d3, order, b ^ 3
+                if not turn:
+                    x, y, z, w = reverse
+                    d0[x] = r0, back, a
+                    d1[y] = r1, back, a + 1
+                    d2[z] = r2, back, a + 2
+                    d3[w] = r3, back, a + 3
+    return cells, moves, ranks, turning, direct, shifted, sides
 
 
-def distances(cells, sides, direct, shifted):
+def locate(positions, blank, cells, ranks):
+    mask = sum(1 << p for p in positions)
+    vertex = cells[mask][blank]
+    flip = REFLECTIONS[vertex & 3]
+    rank = ranks[tuple(sorted(range(5), key=lambda i: flip[positions[i]]))]
+    return mask, vertex, rank
+
+
+def distances(cells, ranks, turning, direct, shifted, sides):
     """Simultaneous breadth-first searches, one bit per goal per byte."""
     n = len(direct)
     reached = [0] * n
     lookup = [None] * n
-    # The first two goals use the low bit of each nibble. A third
-    # reachability flag uses bit one and is accumulated separately.
-    flags = (1, 16, 2)
-    both = int.from_bytes(bytes([flags[0] | flags[1]]) * 120)
-    single = int.from_bytes(bytes([flags[2]]) * 120)
-    full = both | single
+    # One reflection swaps the two 120-byte halves. The other swaps
+    # the nibbles within each byte.
+    swap = bytes((x >> 4) | ((x & 15) << 4) for x in range(256))
+    first = int.from_bytes(b'\x11' * 240)
+    second, third = first << 1, first << 2
+    full = first | second | third
     last = [0] * n
-    pairs, thirds = [0] * n, [0] * n
+    counts = one, two, three = [0] * n, [0] * n, [0] * n
     unpack = int.from_bytes
     starts = []
-    for group in GROUPS:
-        mask = sum(1 << (t - 1) for t in group)
-        starts.append(((mask & 0x5a5a).bit_count() % 2, cells[mask][15]))
+    for k, group in enumerate(GROUPS):
+        mask, goal, rank = locate([t - 1 for t in group], 15, cells, ranks)
+        slot = rank + (goal & 1) * 120
+        flag = 1 << (k + (goal & 2) * 2 + 8 * (239 - slot))
+        starts.append(((mask & 0x5a5a).bit_count() % 2, goal >> 2, flag))
 
-    # Each slide changes the checkerboard parity of the set. Start a
-    # search on round zero or one so all searches update the same side.
+    # An edge changes checkerboard parity. Stagger the goal insertions
+    # so all three searches update the same half of the graph each round.
     depth, remaining = 0, n
     while remaining:
         if depth < 2:
-            for k, (start, goal) in enumerate(starts):
+            for start, goal, flag in starts:
                 if depth == start:
-                    reached[goal] |= flags[k] << (8 * 119)
+                    reached[goal] |= flag
                     lookup[goal] = reached[goal].to_bytes(256)
         for a in sides[depth % 2]:
             bits = reached[a]
@@ -158,54 +222,58 @@ def distances(cells, sides, direct, shifted):
             for b in direct[a]:
                 bits |= reached[b]
             for b, order in shifted[a]:
-                labels = lookup[b]
-                if labels:
+                if labels := lookup[b]:
                     bits |= unpack(order.translate(labels))
+            for b, order in turning[a]:
+                if labels := lookup[b]:
+                    bits |= unpack(order.translate(labels).translate(swap))
             if not bits:
                 continue
-            if bits != reached[a]:
-                reached[a] = bits
-                lookup[a] = bits.to_bytes(256)
-                if bits == full:
-                    last[a] = depth
-                    remaining -= 1
-            pairs[a] += bits & both
-            thirds[a] += bits & single
+            reached[a] = bits
+            lookup[a] = bits.to_bytes(256)
+            if bits == full:
+                last[a] = depth
+                remaining -= 1
+            one[a] += bits & first
+            two[a] += bits & second
+            three[a] += bits & third
         depth += 1
 
     # Each vertex was processed at most ceil(depth/2) times. Recover
     # the first reachable depth from the final depth and visit count.
     if depth > 30:
         raise ArithmeticError("pattern counter overflow")
-    decoders = []
-    for shift, (start, _) in zip((0, 4, 1), starts):
-        decoders.append([bytes(max(0, d + 2 - start - 2 * ((x >> shift) & 15))
-                               for x in range(256)) for d in range(depth)])
-    low, high, single = decoders
-    first, second, third = [], [], []
-    for a, d in enumerate(last):
-        data = pairs[a].to_bytes(120)
-        first.append(data.translate(low[d]))
-        second.append(data.translate(high[d]))
-        third.append(thirds[a].to_bytes(120).translate(single[d]))
-    return first, second, third
+    low = [bytes(max(0, d + 2 - 2 * (x & 15)) for x in range(256))
+           for d in range(depth)]
+    high = [swap.translate(row) for row in low]
+    tables = []
+    for shift, ((start, _, _), count) in enumerate(zip(starts, counts)):
+        table = [None] * (4 * n)
+        for a, d in enumerate(last):
+            # Each accumulator is a packed sum scaled by 2**shift.
+            # Remove that factor just once after all the additions.
+            data = (count[a] >> shift).to_bytes(240)
+            lo = data.translate(low[d - start])
+            hi = data.translate(high[d - start])
+            slot = a * 4
+            table[slot], table[slot + 1] = lo[:120], lo[120:]
+            table[slot + 2], table[slot + 3] = hi[:120], hi[120:]
+        tables.append(table)
+    return tables
 
 
 def prepare():
-    # The graph stays live for the entire batch.
-    enabled = gc.isenabled()
+    # The slide graph stays live until the process exits.
     gc.disable()
-    try:
-        cells, moves, ranks, sides, direct, shifted = geometry()
-        tables = distances(cells, sides, direct, shifted)
-    finally:
-        if enabled:
-            gc.enable()
+    cells, moves, ranks, turning, direct, shifted, sides = geometry()
+    tables = distances(cells, ranks, turning, direct, shifted, sides)
+    gc.freeze()
     groups = [None] * 16
     for i, group in enumerate(GROUPS):
         for t in group:
             groups[t] = i
-    choices = []
+    # Link each move directly to its legal continuations.
+    choices = [[[] for _ in range(17)] for _ in range(16)]
     for z in range(16):
         row = []
         for p in ADJ[z]:
@@ -214,8 +282,12 @@ def prepare():
                 i, j = groups[t], groups[FLIP[t - 1] + 1]
                 updates.append((i, EDGE[p, z], tables[i],
                                 j + 3, EDGE[FLIP[p], FLIP[z]], tables[j]))
-            row.append((p, updates))
-        choices.append([tuple(e for e in row if e[0] != prev) for prev in range(17)])
+            row.append((p, updates, choices[p][z]))
+        # Skip immediate reversals and favor straight moves on ties.
+        choices[z][16] = row
+        for prev in ADJ[z]:
+            choices[z][prev].extend(sorted((e for e in row if e[0] != prev),
+                                           key=lambda e: e[0] + prev != 2 * z))
     return cells, moves, ranks, tables, choices
 
 
@@ -230,18 +302,16 @@ def solve(board, cells, moves, ranks, tables, choices):
         for i, group in enumerate(GROUPS):
             positions = [(FLIP[board.index(FLIP[t - 1] + 1)]
                           if reflected else board.index(t)) for t in group]
-            mask = sum(1 << p for p in positions)
-            rank = ranks[tuple(sorted(range(5), key=positions.__getitem__))]
-            cost = tables[i][cells[mask][z]][rank]
+            mask, vertex, rank = locate(positions, z, cells, ranks)
+            cost = tables[i][vertex][rank]
             records.append((moves[mask], rank, cost))
             total += cost
         bounds.append(total)
 
-    path = []
     priority = {}
     deepest = 0
 
-    def visit(z, edges, left, direct, mirror, prefix):
+    def visit(z, edges, left, direct, mirror, prefix=0):
         nonlocal deepest
         if not direct:
             return True
@@ -250,22 +320,18 @@ def solve(board, cells, moves, ranks, tables, choices):
         if prefix:
             edges = priority.get(prefix, edges)
             best, preferred = left, None
-        child = 0
         left -= 1
-        for edge_info in edges:
-            p, updates = edge_info
+        for p, updates, following in edges:
             tile = board[p]
             i, edge, db, j, flip, other = updates[tile]
-            first = records[i]
-            row, rank, cost = first
+            row, rank, cost = first = records[i]
             new, order, vertex = row[edge]
             x = order[rank]
             u = db[vertex][x]
             h = direct - cost + u
             if h > left:
                 continue
-            second = records[j]
-            row2, rank2, cost2 = second
+            row2, rank2, cost2 = second = records[j]
             new2, order2, vertex2 = row2[flip]
             y = order2[rank2]
             v = other[vertex2][y]
@@ -276,23 +342,23 @@ def solve(board, cells, moves, ranks, tables, choices):
             records[i] = new, x, u
             records[j] = new2, y, v
             board[z] = tile
-            if prefix:
+            if not prefix:
+                if visit(p, following, left, h, k):
+                    return True
+            else:
                 saved = deepest
                 deepest = left + 1
-                if left > boundary:
-                    child = 16 * prefix + p
-            if visit(p, choices[p][z], left, h, k, child):
-                path.append(p)
-                return True
-            if prefix:
+                child = 16 * prefix + p if left > boundary else 0
+                if visit(p, following, left, h, k, child):
+                    return True
                 if deepest < best:
-                    best, preferred = deepest, edge_info
+                    best, preferred = deepest, (p, updates, following)
                 if saved < deepest:
                     deepest = saved
             board[p] = tile
             records[i], records[j] = first, second
-        if prefix and preferred and preferred is not edges[0]:
-            priority[prefix] = (preferred,) + tuple(e for e in edges if e is not preferred)
+        if prefix and preferred and preferred[0] != edges[0][0]:
+            priority[prefix] = [preferred] + [e for e in edges if e[0] != preferred[0]]
         return False
 
     # Prioritize shallow branches that advanced far on the previous
@@ -300,9 +366,9 @@ def solve(board, cells, moves, ranks, tables, choices):
     bound = max(bounds)
     while True:
         boundary = bound - 6
-        deepest = bound
+        deepest = bound + 1
         if visit(blank, choices[blank][16], bound, *bounds, 1):
-            return path[::-1]
+            return bound
         # Every slide flips Manhattan parity. Both pattern sums share
         # that parity, as does every solution.
         bound += 2
@@ -318,12 +384,12 @@ def main():
     answers = []
     for i in range(1, len(data), 16):
         board = data[i:i+16]
-        path = small_solution(board) if args is None else None
-        if path is None:
+        distance = small_solution(board) if args is None else None
+        if distance is None:
             if args is None:
                 args = prepare()
-            path = solve(board, *args)
-        answers.append(str(len(path)))
+            distance = solve(board, *args)
+        answers.append(str(distance))
     with open(os.path.join(dest, name[:-3] + '.out'), 'w', encoding='utf-8') as stream:
         stream.write('\n'.join(answers) + '\n')
 
