@@ -11,31 +11,59 @@ one minimum move count in input order. The contest guarantees solvable boards.
 
 ## Search
 
-IDA* searches in increasing order of the total move budget. A slide changes
-Manhattan distance by one, so only budgets of the initial distance's parity
-can reach the goal. The solver skips immediate reversals and tries promising
-shallow branches first based on the preceding iteration. Ordering never
-removes a branch. The first successful budget is optimal.
+IDA* tries increasing move budgets. A slide changes Manhattan distance by
+one, and all the pattern corrections are even. The solver can therefore
+raise the budget by two after each failed search. A zero bound on the
+remaining distance means every tile is home. The first successful budget
+gives the minimum length.
 
-For easy files the solver tries Manhattan bounds through 24 before building
-the larger tables. If that search fails, the full search starts from its own
-lower bound and continues until it finds a solution.
+The solver first tries Manhattan distance alone through 20 moves. This
+lets easy batches finish without loading the pattern tables. Once a board
+needs the tables, all remaining boards use them. In each iteration the
+solver records which shallow branches reached the greatest depth so it
+can try them first next time.
 
-## Pattern databases
+The move lists skip immediate reversals and redundant trips around a
+2×2 square. Twelve consecutive slides around that square restore it, so
+seven can be replaced by five in the opposite direction. Six slides in
+either direction have the same effect. The search keeps the clockwise
+choice. To see that these choices always leave a shortest path, take a
+shortest blank walk maximizing clockwise signed area, closing it with a
+fixed segment. Replacing six counterclockwise slides with six clockwise
+ones would increase that area by three unit squares without changing the
+endpoint or the puzzle. Thus the maximizing walk already obeys the rule.
 
-The program computes all tables in memory at runtime. Three groups partition
-the numbered tiles. Each group charges one for moving one of its five tiles
-and zero for any other slide. With those five tiles fixed, the blank can
-roam freely within its connected component. Collapsing each such component
-leaves a graph with unit-cost edges.
+## Pattern tables
 
-A reverse breadth-first search computes the minimum charge from every
-abstract state. Python integers track all 120 assignments of five tile labels
-to occupied squares in parallel. Each slide changes checkerboard parity, so
-the search updates alternating halves of the graph. Counting reachable rounds
-recovers the first round that reached each assignment.
+The three groups are (1, 2, 3, 6, 7), (4, 8, 11, 12, 15) and
+(5, 9, 10, 13, 14). A group pays one for sliding one of its tiles and
+zero otherwise. With its five tiles fixed, the blank can move freely
+within a connected component of the remaining squares. A reverse
+breadth-first search from the goal on these components gives the minimum
+charge for each arrangement of the five tiles and blank.
 
-Each real slide pays exactly one group, so the sum of the three distances is
-a lower bound. The solver takes the larger of that sum and the sum obtained
-by transposing both board positions and goal labels. Only the group containing
-the moved tile needs a new lookup in each orientation.
+Each slide pays exactly one group. The sum of the minimum charges is
+therefore a lower bound, even if the groups would need different paths
+to achieve those minima. Transposing positions and goal labels gives a
+second lower bound. The search checks both. Only the moved tile's group
+in each orientation can change, since a free move is reversible.
+
+### Storage
+
+`patterns.txt` is a single line of base64-encoded zlib data. Each group
+has a 2²⁰-byte index followed by 256 rows of 16 bytes. Each tile position
+occupies four bits of the index key, least significant first in the order
+above. The indexed byte selects a row, and the blank position selects a
+column. Each value is a nonnegative even correction to Manhattan distance.
+
+To pack the tables, subtract each group's Manhattan distance from its
+minimum charges. Merge rows that agree wherever both have a valid blank.
+A blank on a group tile is impossible, so those columns can take any
+value. For rare rows outside the codebook, use a constant even correction
+no greater than the smallest valid correction in that row. This preserves
+both admissibility and invariance under free moves. Unused keys with
+duplicate tile positions are filled from adjacent entries for compression.
+
+All 17,297,280 legal group and blank placements were checked against the
+uncompressed distances. Of these, 1,591 have a reduced lower bound.
+The search still proves the exact solution length.
