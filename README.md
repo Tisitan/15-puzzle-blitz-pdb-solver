@@ -9,25 +9,39 @@ the only `.in` file in `MAKEFUN_INPUT_DIR` (default `/input`) and writes the
 matching `.out` in `MAKEFUN_OUTPUT_DIR` (default `/output`). Each line gives
 one minimum move count in input order. The contest guarantees solvable boards.
 
+## Architecture
+
+- `main.py`: minimal cold-start entrypoint handling `posix` I/O and fast
+  Manhattan IDA* up to 20 moves so short batches finish without parsing or
+  inflating the pattern engine.
+- `solver.py`: lazily loaded dual-mirror 5-5-5 additive PDB IDA* engine with
+  pre-added Manhattan step rows (built via `bytes.translate` and signed
+  `memoryview.cast('b')`), stack-resident walrus expressions, deferred depth
+  decrement (`< left`), and CPython 3.13 slot-0..15 local pinning and parameter
+  ordering for superinstruction fusion.
+- `patterns.txt`: base64-encoded RFC 1951 raw deflate stream containing the
+  three 2²⁰-byte Hilbert-indexed 5-tile codebook tables, three 16×256-byte
+  blank-excess tables, and the minimized 777-state length-8 canonical blank-walk
+  DFA.
+
 ## Search
 
 IDA* tries increasing move budgets. A slide changes Manhattan distance by
 one, and all the pattern corrections are even. The solver can therefore
-raise the budget by two after each failed search. A zero bound on the
-remaining distance means every tile is home. The first successful budget
-gives the minimum length.
+raise the budget by two after each failed search. Every solvable board with
+`h <= 2` (and hence Manhattan distance `<= 2`) has exact optimal length `h`,
+so the first contour reaching `h <= 2` proves the minimum length.
 
-The solver first tries Manhattan distance alone through 20 moves. This
-lets easy batches finish without loading the pattern tables. Once a board
-needs the tables, all remaining boards use them. In each iteration the
-solver tracks the deepest principal-variation path from the prior contour
-so it explores that path first on the next contour.
+In each iteration the solver tracks the lowest-heuristic principal-variation
+path (`h < _deepest`) from the prior contour so it explores that path first
+on the next contour.
 
 The move automaton eliminates immediate reversals and all non-canonical
-blank walks up to length 8 under a fixed total order on board positions
-(center-first), minimized to 777 states. Because every equivalence class of
-same-length blank walks producing the same tile permutation retains its
-lexicographically smallest representative, every shortest solution remains
+blank walks up to length 8 under a fixed total order on board positions,
+minimized to 777 states with outgoing transitions ordered goal-directed
+(descending cell index toward the goal corner). Because every equivalence
+class of same-length blank walks producing the same tile permutation retains
+its lexicographically smallest representative, every shortest solution remains
 reachable and exact optimality is strictly preserved.
 
 ## Pattern tables
@@ -48,12 +62,12 @@ change, since a free move is reversible.
 
 ### Storage
 
-`patterns.txt` is a single line of base64-encoded raw deflate (RFC 1951)
-data tuned for fast inflation (4 dynamic Huffman blocks with 9-bit
-literal/length and 6-bit distance tables, minimum match distance 16). It
-unpacks directly into three 2²⁰-byte Hilbert-indexed codebook arrays,
-three 16×256-byte blank-excess tables, and the 2-byte-aligned minimized
-length-8 canonical blank-walk DFA (unpacked via built-in `memoryview`).
+`patterns.txt` (`465,668` bytes) is a single line of base64-encoded raw
+deflate (RFC 1951) data tuned for fast inflation: one unified dynamic
+Huffman block (9-bit literal/length and 6-bit distance tables, 100% primary
+table hits in `inflate_fast`) covering the three codebook tables, followed
+by one uncompressed `BTYPE=00` stored (`memcpy`) tail block holding the
+blank-excess rows and the 2-byte-aligned minimized length-8 DFA.
 
 To pack the tables, subtract each group's Manhattan distance from its
 minimum charges and merge rows that agree on all valid blank positions.
