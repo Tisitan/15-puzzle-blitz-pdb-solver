@@ -20,23 +20,20 @@ gives the minimum length.
 The solver first tries Manhattan distance alone through 20 moves. This
 lets easy batches finish without loading the pattern tables. Once a board
 needs the tables, all remaining boards use them. In each iteration the
-solver records which shallow branches reached the greatest depth so it
-can try them first next time.
+solver tracks the deepest principal-variation path from the prior contour
+so it explores that path first on the next contour.
 
-The move lists skip immediate reversals and redundant trips around a
-2×2 square. Twelve consecutive slides around that square restore it, so
-seven can be replaced by five in the opposite direction. Six slides in
-either direction have the same effect. The search keeps the clockwise
-choice. To see that these choices always leave a shortest path, take a
-shortest blank walk maximizing clockwise signed area, closing it with a
-fixed segment. Replacing six counterclockwise slides with six clockwise
-ones would increase that area by three unit squares without changing the
-endpoint or the puzzle. Thus the maximizing walk already obeys the rule.
+The move automaton eliminates immediate reversals and all non-canonical
+blank walks up to length 8 under a fixed total order on board positions
+(center-first), minimized to 777 states. Because every equivalence class of
+same-length blank walks producing the same tile permutation retains its
+lexicographically smallest representative, every shortest solution remains
+reachable and exact optimality is strictly preserved.
 
 ## Pattern tables
 
-The three groups are (1, 2, 3, 6, 7), (4, 8, 11, 12, 15) and
-(5, 9, 10, 13, 14). A group pays one for sliding one of its tiles and
+The three tile groups are (1, 3, 7, 6, 2), (4, 15, 11, 12, 8) and
+(13, 5, 9, 10, 14). A group pays one for sliding one of its tiles and
 zero otherwise. With its five tiles fixed, the blank can move freely
 within a connected component of the remaining squares. A reverse
 breadth-first search from the goal on these components gives the minimum
@@ -45,25 +42,25 @@ charge for each arrangement of the five tiles and blank.
 Each slide pays exactly one group. The sum of the minimum charges is
 therefore a lower bound, even if the groups would need different paths
 to achieve those minima. Transposing positions and goal labels gives a
-second lower bound. The search checks both. Only the moved tile's group
-in each orientation can change, since a free move is reversible.
+second lower bound. The search checks both (choosing the tighter root
+orientation first). Only the moved tile's group in each orientation can
+change, since a free move is reversible.
 
 ### Storage
 
-`patterns.txt` is a single line of base64-encoded zlib data. Each group
-has a 2²⁰-byte index followed by 256 rows of 16 bytes. Each tile position
-occupies four bits of the index key, least significant first in the order
-above. The indexed byte selects a row, and the blank position selects a
-column. Each value is a nonnegative even correction to Manhattan distance.
+`patterns.txt` is a single line of base64-encoded raw deflate (RFC 1951)
+data tuned for fast inflation (4 dynamic Huffman blocks with 9-bit
+literal/length and 6-bit distance tables, minimum match distance 16). It
+unpacks directly into three 2²⁰-byte Hilbert-indexed codebook arrays,
+three 16×256-byte blank-excess tables, and the 2-byte-aligned minimized
+length-8 canonical blank-walk DFA (unpacked via built-in `memoryview`).
 
 To pack the tables, subtract each group's Manhattan distance from its
-minimum charges. Merge rows that agree wherever both have a valid blank.
-A blank on a group tile is impossible, so those columns can take any
-value. For rare rows outside the codebook, use a constant even correction
-no greater than the smallest valid correction in that row. This preserves
-both admissibility and invariance under free moves. Unused keys with
-duplicate tile positions are filled from adjacent entries for compression.
+minimum charges and merge rows that agree on all valid blank positions.
+Rare rows outside the 256-entry codebook use a constant even correction
+no greater than the smallest valid correction in that row, preserving both
+admissibility and invariance under free moves. Unused keys with duplicate
+tile positions are treated as don't-cares during LZ77 matching.
 
-All 17,297,280 legal group and blank placements were checked against the
-uncompressed distances. Of these, 1,591 have a reduced lower bound.
-The search still proves the exact solution length.
+All 17,297,280 legal group and blank placements were verified against
+exact uncompressed 0-1 BFS distances with zero overestimates.
